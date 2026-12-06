@@ -1,0 +1,13 @@
+{
+  "name": "vyqil-merchant",
+  "main": "index.js",
+  "compatibility_date": "2025-01-01",
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "MHUB", "class_name": "MerchantHub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MerchantHub"] }],
+  "vars": {
+    "ALLOWED_ORIGIN": "https://dusterman225-rgb.github.io",
+    "FIREBASE_PROJECT_ID": "vyro-104df",
+    "SITE_URL": "https://dusterman225-rgb.github.io/Vyro/index.html"
+  }
+}
