@@ -22,6 +22,9 @@ export const FEE_BPS = 200n;                    // 2%, paid by the merchant out 
 const MAX_STARTUP = 2000000n;                   // one-time USDC account opening cost allowed on top of the 2% ($2)
 const MIN_CENTS = 50, MAX_CENTS = 10000000;     // $0.50 .. $100,000.00
 const EXPIRE_MIN = 15, EXPIRE_MAX = 1440;
+const RANK = { none: 0, api: 1, cashier: 1, manager: 2, owner: 3 };
+// Lowest role allowed to run each operation. Cashiers: sell and look. Managers: refunds, staff, settings, statements. Owners: also delete the account.
+const NEED = { me: 0, profile: 0, request: 1, cancel: 1, list: 1, statement: 2, settings: 2, challenge: 2, verify: 2, apikey: 2, apikey_revoke: 2, webhook: 2, staff: 2, refund: 2, delete: 3 };
 const HANDLE = /^[a-z0-9_]{3,24}\.biz$/;        // business handles always end in .biz; personal usernames can never contain a dot
 
 // ---------------------------------------------------------------- small helpers
@@ -72,6 +75,22 @@ export function verifyTx(tx, o) {
   return { ok: true, payer: payer, merchantUnits: R, feeUnits: F, startupUnits: F - need };
 }
 
+// Pure check: did the business wallet really send this refund to the customer? (needs the reference key when found by reference)
+export function verifyRefund(tx, o) {
+  if (!tx || !tx.meta) return { ok: false, error: 'not-found' };
+  if (tx.meta.err) return { ok: false, error: 'failed' };
+  const msg = tx.transaction && tx.transaction.message; if (!msg) return { ok: false, error: 'bad-tx' };
+  const keys = (msg.accountKeys || []).map((k) => (typeof k === 'string' ? k : k.pubkey));
+  if (o.ref && keys.indexOf(o.ref) < 0) return { ok: false, error: 'no-reference' };
+  const delta = {};
+  const add = (arr, sign) => (arr || []).forEach((b) => { if (b.mint !== o.mint || !b.owner) return; delta[b.owner] = (delta[b.owner] || 0n) + sign * BigInt(b.uiTokenAmount.amount); });
+  add(tx.meta.postTokenBalances, 1n); add(tx.meta.preTokenBalances, -1n);
+  const U = BigInt(o.units);
+  if ((delta[o.to] || 0n) < U) return { ok: false, error: 'customer-not-paid' };
+  if ((delta[o.from] || 0n) > -U) return { ok: false, error: 'wrong-sender' };
+  return { ok: true };
+}
+
 async function rpc(env, method, params) {
   const r = await fetch(env.SOLANA_RPC, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: method, params: params }) });
   const j = await r.json(); if (j.error) throw new Error(j.error.message || 'rpc'); return j.result;
@@ -106,7 +125,7 @@ function origins(env) { return String(env.ALLOWED_ORIGIN || '').split(',').map((
 function cors(env, origin) { const ok = origins(env).indexOf(origin) >= 0; return { 'Access-Control-Allow-Origin': ok ? origin : (origins(env)[0] || ''), 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Vary': 'Origin' }; }
 function reply(env, origin, obj, status, extra) { return new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status: status || 200, headers: Object.assign({ 'Content-Type': typeof obj === 'string' ? 'text/csv; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store' }, cors(env, origin), extra || {}) }); }
 
-const AUTH_PATHS = ['/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
+const AUTH_PATHS = ['/m/staff', '/m/refund', '/m/delete', '/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
 const API_KEY_OK = ['/m/me', '/m/request', '/m/cancel', '/m/list', '/m/statement'];   // an API key can create and read requests, never change the wallet or settings
 
 export default {
@@ -123,6 +142,8 @@ export default {
     const ip = req.headers.get('CF-Connecting-IP') || 'x';
     try {
       if (req.method === 'GET' && path === '/m/pub') return out(await call('pub', { u: clean(url.searchParams.get('u'), 40).toLowerCase() }));
+      if (req.method === 'GET' && path === '/m/refund/get') return out(await call('refund_get', { id: clean(url.searchParams.get('id'), 40) }));
+      if (req.method === 'POST' && path === '/m/refund/report') { let b2; try { b2 = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); } return out(await call('refund_apireport', { id: clean(b2.id, 40), signature: clean(b2.signature, 100), env: envPick(env), ip: ip })); }
       if (req.method === 'GET' && path === '/m/r') return out(await call('get', { id: clean(url.searchParams.get('id'), 40), env: envPick(env) }));
       if (req.method === 'POST' && (path === '/m/open' || path === '/m/r/report')) {
         let b; try { b = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); }
@@ -131,13 +152,13 @@ export default {
       }
       if (AUTH_PATHS.indexOf(path) < 0) return reply(env, origin, { error: 'not-found' }, 404);
       const tok = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-      let uid = null, viaKey = false;
+      let uid = null, viaKey = false, email = '';
       if (/^vqk_(live|test)_[A-Za-z0-9]{20,}$/.test(tok)) {
         if (API_KEY_OK.indexOf(path) < 0) return reply(env, origin, { error: 'key-not-allowed', detail: 'API keys cannot change settings.' }, 403);
         const k = await call('keyUid', { hash: await sha256hex(tok) }); if (!k.body.uid) return reply(env, origin, { error: 'bad-key' }, 401); uid = k.body.uid; viaKey = true;
-      } else { const u = await firebaseUser(tok, env); if (!u) return reply(env, origin, { error: 'signin', detail: 'Please sign in again.' }, 401); if (!u.verified) return reply(env, origin, { error: 'verify-email', detail: 'Please verify your email first.' }, 403); uid = u.uid; }
+      } else { const u = await firebaseUser(tok, env); if (!u) return reply(env, origin, { error: 'signin', detail: 'Please sign in again.' }, 401); if (!u.verified) return reply(env, origin, { error: 'verify-email', detail: 'Please verify your email first.' }, 403); uid = u.uid; email = u.email; }
       let b = {}; if (req.method === 'POST') { try { b = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); } }
-      const a = Object.assign({}, b, { uid: uid, viaKey: viaKey, site: env.SITE_URL, env: envPick(env), month: url.searchParams.get('month') || '', ip: ip });
+      const a = Object.assign({}, b, { uid: uid, email: email, viaKey: viaKey, site: env.SITE_URL, env: envPick(env), month: url.searchParams.get('month') || '', ip: ip });
       const op = path.slice(3).replace('/', '_');
       const r = await call(op, a);
       if (path === '/m/statement' && r.status === 200) return reply(env, origin, r.body.csv, 200, { 'Content-Disposition': 'attachment; filename="vyqilpay-' + (a.month || 'all') + '.csv"' });
@@ -160,6 +181,12 @@ export class MerchantHub {
     this.sql.exec('CREATE TABLE IF NOT EXISTS events (n INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT, uid TEXT, type TEXT, at INTEGER)');   // append-only history
     this.sql.exec('CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT, url TEXT, body TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, state TEXT DEFAULT \'queued\', last TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS rate (k TEXT PRIMARY KEY, n INTEGER, win INTEGER)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS staff (email TEXT PRIMARY KEY, merchant TEXT, uid TEXT, name TEXT, role TEXT, created INTEGER)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS staff_m ON staff (merchant)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS refunds (id TEXT PRIMARY KEY, req TEXT, uid TEXT, ref TEXT, units TEXT, reason TEXT, by TEXT, status TEXT, sig TEXT, to_wallet TEXT, from_wallet TEXT, created INTEGER, checked INTEGER)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS refunds_req ON refunds (req)');
+    try { this.sql.exec('ALTER TABLE requests ADD COLUMN by TEXT'); } catch (e) { /* already there */ }
+    try { this.sql.exec('ALTER TABLE requests ADD COLUMN cust TEXT'); } catch (e) { /* already there */ }
   }
   out(o, s) { return new Response(JSON.stringify(o), { status: s || 200 }); }
   limit(k, max, ms) { const t = now(), r = this.sql.exec('SELECT n, win FROM rate WHERE k=?', k).toArray()[0]; if (!r || t - r.win > ms) { this.sql.exec('INSERT OR REPLACE INTO rate VALUES (?,?,?)', k, 1, t); return true; } if (r.n >= max) return false; this.sql.exec('UPDATE rate SET n=n+1 WHERE k=?', k); return true; }
@@ -170,18 +197,38 @@ export class MerchantHub {
   async fetch(req) {
     const { op, a } = await req.json();
     const fn = this['op_' + op]; if (!fn) return this.out({ error: 'not-found' }, 404);
-    return fn.call(this, a || {});
+    const args = a || {};
+    if (args.uid && NEED[op] !== undefined) {
+      // Who is really asking? The owner, a staff member (mapped onto the business they work for), an API key, or a brand-new person.
+      const act = this.actor(args);
+      args.role = act.role; args.by = act.by; args.actorUid = args.uid; args.uid = act.uid;
+      if (RANK[act.role] < NEED[op]) return this.out({ error: 'not-allowed', detail: NEED[op] >= 3 ? 'Only the owner can do this.' : 'Ask a manager or the owner to do this.' }, 403);
+    }
+    return fn.call(this, args);
+  }
+  actor(a) {
+    if (a.viaKey) return { uid: a.uid, role: 'api', by: 'API' };
+    const own = this.me(a.uid); if (own) return { uid: a.uid, role: 'owner', by: 'Owner' };
+    let st = this.sql.exec('SELECT * FROM staff WHERE uid=?', a.uid).toArray()[0];
+    if (!st && a.email) {   // first sign-in of someone the business added by email (the email is already verified by the front door)
+      st = this.sql.exec('SELECT * FROM staff WHERE email=?', a.email).toArray()[0];
+      if (st) this.sql.exec('UPDATE staff SET uid=? WHERE email=?', a.uid, a.email);
+    }
+    if (st && this.me(st.merchant)) return { uid: st.merchant, role: st.role === 'manager' ? 'manager' : 'cashier', by: st.name || st.email };
+    return { uid: a.uid, role: 'none', by: '' };
   }
 
   // ---- merchants ----
   op_keyUid(a) { const r = this.sql.exec('SELECT uid FROM apikeys WHERE hash=?', a.hash).toArray()[0]; if (r) this.sql.exec('UPDATE apikeys SET last=? WHERE hash=?', now(), a.hash); return this.out({ uid: r ? r.uid : '' }); }
   op_pub(a) { const m = HANDLE.test(a.u) ? this.byHandle(a.u) : null; if (!m || !m.verified) return this.out({ error: 'not-found', detail: 'No verified business has that name.' }, 404); return this.out({ ok: true, handle: m.handle, name: m.name, business: true }); }
   op_me(a) {
-    const m = this.me(a.uid); if (!m) return this.out({ ok: true, merchant: null });
-    const keys = this.sql.exec('SELECT label, created, last, substr(hash,1,6) AS id FROM apikeys WHERE uid=?', a.uid).toArray();
-    return this.out({ ok: true, merchant: { name: m.name, handle: m.handle, wallet: m.wallet, verified: !!m.verified, threshold: m.threshold, hookUrl: m.hook_url || '', hasSecret: !!m.hook_secret }, keys: keys, site: a.site });
+    const m = this.me(a.uid); if (!m) return this.out({ ok: true, role: a.role, merchant: null });
+    const boss = RANK[a.role] >= 2;
+    const keys = boss ? this.sql.exec('SELECT label, created, last, substr(hash,1,6) AS id FROM apikeys WHERE uid=?', a.uid).toArray() : [];
+    return this.out({ ok: true, role: a.role, merchant: { name: m.name, handle: m.handle, wallet: boss ? m.wallet : '', verified: !!m.verified, threshold: m.threshold, hookUrl: boss ? (m.hook_url || '') : '', hasSecret: boss && !!m.hook_secret }, keys: keys, site: a.site });
   }
   op_profile(a) {
+    if (a.role !== 'none' && RANK[a.role] < 2) return this.out({ error: 'not-allowed', detail: 'Ask a manager or the owner to do this.' }, 403);
     const name = clean(a.name, 60), handle = clean(a.handle, 40).toLowerCase(), wallet = clean(a.wallet, 60);
     if (name.length < 2) return this.out({ error: 'bad-name', detail: 'Enter your business name.' }, 400);
     if (!HANDLE.test(handle)) return this.out({ error: 'bad-handle', detail: 'Business usernames are 3-24 letters, numbers or underscores, followed by .biz (example: joes_coffee.biz).' }, 400);
@@ -216,27 +263,27 @@ export class MerchantHub {
     const id = rid(), ref = b58enc(rand(32)), units = BigInt(cents) * 10000n, t = now();
     const mins = Math.min(EXPIRE_MAX, Math.max(5, Math.round(+o.expiresMin || EXPIRE_MIN)));
     if (o.idem) { const ex = this.sql.exec('SELECT * FROM requests WHERE uid=? AND idem=?', m.uid, o.idem).toArray()[0]; if (ex) return { rq: ex, existing: true }; }
-    this.sql.exec('INSERT INTO requests (id, uid, ref, units, cents, invoice, note, status, source, created, expires, idem, wallet) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      id, m.uid, ref, units.toString(), cents, clean(o.invoice, 40), clean(o.note, 140), 'open', o.source || 'portal', t, t + mins * 60000, o.idem || null, m.wallet);
+    this.sql.exec('INSERT INTO requests (id, uid, ref, units, cents, invoice, note, status, source, created, expires, idem, wallet, by, cust) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      id, m.uid, ref, units.toString(), cents, clean(o.invoice, 40), clean(o.note, 140), 'open', o.source || 'portal', t, t + mins * 60000, o.idem || null, m.wallet, clean(o.by, 60), clean(o.customer, 40));
     const rq = this.sql.exec('SELECT * FROM requests WHERE id=?', id).toArray()[0]; this.event(rq, 'created'); return { rq: rq, existing: false };
   }
   view(rq, m, site) {
     const s = split(rq.units), paid = rq.status === 'finalized' || (rq.status === 'confirmed' && m && m.threshold === 'confirmed');
     return { id: rq.id, status: rq.status, paid: paid, businessName: m ? m.name : '', handle: m ? m.handle : '', business: true, wallet: rq.wallet, ref: rq.ref, units: rq.units, usdCents: rq.cents, invoice: rq.invoice, note: rq.note,
-      fee: s.fee.toString(), net: s.net.toString(), expiresAt: rq.expires, createdAt: rq.created, signature: rq.sig || '', issue: rq.issue || '', link: (site || '') + (String(site || '').indexOf('?') < 0 ? '?pay=' : '&pay=') + rq.id };
+      fee: s.fee.toString(), net: s.net.toString(), expiresAt: rq.expires, createdAt: rq.created, signature: rq.sig || '', issue: rq.issue || '', by: rq.by || '', customer: rq.cust || '', refunded: this.refundedOf(rq.id).toString(), payer: rq.payer || '', link: (site || '') + (String(site || '').indexOf('?') < 0 ? '?pay=' : '&pay=') + rq.id };
   }
   op_request(a) {
     const m = this.me(a.uid); if (!m || !m.verified) return this.out({ error: 'not-ready', detail: 'Finish your business profile and verify your wallet first.' }, 403);
     if (!this.limit('rq:' + a.uid, 600, 3600000)) return this.out({ error: 'slow-down' }, 429);
     const cents = parseCents(a.amount); if (cents == null) return this.out({ error: 'bad-amount', detail: 'Amount must be between $0.50 and $100,000.00, with at most 2 decimals.' }, 400);
-    const r = this.makeRequest(m, cents, { invoice: a.invoice, note: a.note, expiresMin: a.expiresMin, idem: clean(a.idempotencyKey, 64), source: a.viaKey ? 'api' : 'portal' });
+    const r = this.makeRequest(m, cents, { invoice: a.invoice, note: a.note, expiresMin: a.expiresMin, idem: clean(a.idempotencyKey, 64), source: a.viaKey ? 'api' : 'portal', by: a.by, customer: a.customer });
     return this.out({ ok: true, existing: r.existing, request: this.view(r.rq, m, a.site) });
   }
   op_open(a) {
     const m = HANDLE.test(a.u) ? this.byHandle(a.u) : null; if (!m || !m.verified) return this.out({ error: 'not-found', detail: 'No verified business has that name.' }, 404);
     if (!this.limit('open:' + a.ip, 30, 3600000) || !this.limit('openm:' + m.uid, 400, 3600000)) return this.out({ error: 'slow-down', detail: 'Too many requests. Try again later.' }, 429);
     const cents = parseCents(a.amount); if (cents == null) return this.out({ error: 'bad-amount', detail: 'Enter an amount between $0.50 and $100,000.00.' }, 400);
-    const r = this.makeRequest(m, cents, { source: 'qr', expiresMin: 30 });
+    const r = this.makeRequest(m, cents, { source: 'qr', expiresMin: 30, by: 'Customer QR' });
     return this.out({ ok: true, request: this.view(r.rq, m, a.site) });
   }
   op_cancel(a) {
@@ -252,7 +299,7 @@ export class MerchantHub {
   async op_get(a) {
     const rq = this.sql.exec('SELECT * FROM requests WHERE id=?', a.id).toArray()[0]; if (!rq) return this.out({ error: 'not-found', detail: 'This payment request was not found.' }, 404);
     const m = this.me(rq.uid), r2 = await this.refresh(rq, m, a.env);
-    const v = this.view(r2, m, ''); delete v.link; return this.out({ ok: true, request: v });
+    const v = this.view(r2, m, ''); delete v.link; delete v.by; delete v.customer; delete v.refunded; delete v.payer; return this.out({ ok: true, request: v });
   }
   async op_report(a) {
     const rq = this.sql.exec('SELECT * FROM requests WHERE id=?', a.id).toArray()[0]; if (!rq) return this.out({ error: 'not-found' }, 404);
@@ -291,6 +338,121 @@ export class MerchantHub {
       }
     } catch (e) { /* the chain or the network was busy: the next look will try again */ }
     return this.sql.exec('SELECT * FROM requests WHERE id=?', rq.id).toArray()[0] || rq;
+  }
+
+  // ---- refunds (managers and owners) ----
+  refundedOf(reqId) { const r = this.sql.exec("SELECT units FROM refunds WHERE req=? AND status IN ('open','sent')", reqId).toArray(); return r.reduce((n, x) => n + BigInt(x.units), 0n); }
+  refundView(rf, site) {
+    const amt = (Number(rf.units) / 1e6).toFixed(2), q = this.sql.exec('SELECT invoice FROM requests WHERE id=?', rf.req).toArray()[0];
+    // The business opens this link in VyqilPay and approves with its own wallet. It is a normal VyqilPay transfer: VyqilPay pays the network fee and adds 1% on top.
+    return { id: rf.id, request: rf.req, units: rf.units, amount: amt, reason: rf.reason, status: rf.status, by: rf.by, createdAt: rf.created, to: rf.to_wallet, from: rf.from_wallet, invoice: q ? q.invoice : '', signature: rf.sig || '',
+      link: (site || '') + (String(site || '').indexOf('?') < 0 ? '?refund=' : '&refund=') + rf.id };
+  }
+  // The refund is sent from the business's own wallet (VyqilPay never holds money). We confirm it on the chain before calling it sent.
+  async settleRefund(rf, m, env, sig, needRef) {
+    const st = await rpc(env, 'getSignatureStatuses', [[sig], { searchTransactionHistory: true }]), s = st && st.value && st.value[0];
+    if (!s) return { ok: false, error: 'not-found', detail: 'That transaction is not on the Solana network yet.' };
+    if (s.err) return { ok: false, error: 'failed', detail: 'That transaction failed.' };
+    if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') return { ok: false, error: 'wait', detail: 'Still confirming. Try again in a few seconds.' };
+    const tx = await rpc(env, 'getTransaction', [sig, { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: 0 }]);
+    if (!needRef && (!tx || !tx.blockTime || tx.blockTime * 1000 < rf.created - 60000)) return { ok: false, error: 'too-old', detail: 'That transaction happened before this refund was created.' };
+    const v = verifyRefund(tx, { mint: MINT, from: rf.from_wallet, to: rf.to_wallet, units: rf.units, ref: needRef ? rf.ref : '' });
+    if (!v.ok) return { ok: false, error: v.error, detail: 'That transaction does not match this refund (' + v.error + ').' };
+    this.sql.exec("UPDATE refunds SET status='sent', sig=? WHERE id=? AND status='open'", sig, rf.id);
+    return { ok: true };
+  }
+  async refreshRefund(rf, m, env) {
+    if (rf.status !== 'open' || !env || !env.SOLANA_RPC || now() - (rf.checked || 0) < 3000) return rf;
+    this.sql.exec('UPDATE refunds SET checked=? WHERE id=?', now(), rf.id);
+    try {
+      const l = await rpc(env, 'getSignaturesForAddress', [rf.ref, { limit: 5, commitment: 'confirmed' }]); const hit = (l || []).filter((x) => !x.err)[0];
+      if (hit) await this.settleRefund(rf, m, env, hit.signature, true);
+    } catch (e) { /* try again next time */ }
+    return this.sql.exec('SELECT * FROM refunds WHERE id=?', rf.id).toArray()[0] || rf;
+  }
+  async op_refund(a) {
+    const m = this.me(a.uid); if (!m) return this.out({ error: 'no-profile' }, 400);
+    const act = a.action || 'list';
+    if (act === 'list') {
+      const rows = a.requestId ? this.sql.exec('SELECT * FROM refunds WHERE uid=? AND req=? ORDER BY created DESC LIMIT 50', a.uid, clean(a.requestId, 40)).toArray() : this.sql.exec('SELECT * FROM refunds WHERE uid=? ORDER BY created DESC LIMIT 100', a.uid).toArray();
+      const out = []; for (const r of rows) out.push(this.refundView(r, a.site));
+      return this.out({ ok: true, refunds: out });
+    }
+    if (act === 'create') {
+      if (!this.limit('rf:' + a.uid, 60, 3600000)) return this.out({ error: 'slow-down' }, 429);
+      const rq = this.sql.exec('SELECT * FROM requests WHERE id=? AND uid=?', clean(a.requestId, 40), a.uid).toArray()[0]; if (!rq) return this.out({ error: 'not-found', detail: 'That payment was not found.' }, 404);
+      if (rq.status !== 'confirmed' && rq.status !== 'finalized') return this.out({ error: 'not-paid', detail: 'Only a paid sale can be refunded.' }, 400);
+      if (!rq.payer) return this.out({ error: 'no-payer', detail: 'This sale has no customer wallet on record.' }, 400);
+      const cents = /^\d{1,9}(\.\d{1,2})?$/.test(String(a.amount == null ? '' : a.amount).trim()) ? Math.round(parseFloat(a.amount) * 100) : 0;
+      if (cents < 1) return this.out({ error: 'bad-amount', detail: 'Enter the refund amount, for example 5.00.' }, 400);
+      const units = BigInt(cents) * 10000n, left = BigInt(rq.units) - this.refundedOf(rq.id);
+      if (this.sql.exec("SELECT 1 FROM refunds WHERE req=? AND status='open'", rq.id).toArray().length) return this.out({ error: 'refund-open', detail: 'A refund for this sale is already waiting. Finish or cancel it first.' }, 409);
+      if (units > left) return this.out({ error: 'too-much', detail: 'You can refund at most $' + (Number(left) / 1e6).toFixed(2) + ' more on this sale.' }, 400);
+      const id = rid(); this.sql.exec("INSERT INTO refunds (id, req, uid, ref, units, reason, by, status, to_wallet, from_wallet, created) VALUES (?,?,?,?,?,?,?,'open',?,?,?)", id, rq.id, a.uid, b58enc(rand(32)), units.toString(), clean(a.reason, 140), clean(a.by, 60), rq.payer, m.wallet, now());
+      this.event(rq, 'refund-started');
+      return this.out({ ok: true, refund: this.refundView(this.sql.exec('SELECT * FROM refunds WHERE id=?', id).toArray()[0], a.site) });
+    }
+    const rf = this.sql.exec('SELECT * FROM refunds WHERE id=? AND uid=?', clean(a.id, 40), a.uid).toArray()[0]; if (!rf) return this.out({ error: 'not-found' }, 404);
+    if (act === 'cancel') { if (rf.status !== 'open') return this.out({ error: 'too-late', detail: 'This refund is already ' + rf.status + '.' }, 409); this.sql.exec("UPDATE refunds SET status='cancelled' WHERE id=?", rf.id); return this.out({ ok: true }); }
+    if (act === 'report') {
+      if (rf.status !== 'open') return this.out({ ok: true, refund: this.refundView(rf, a.site) });
+      const sig = clean(a.signature, 100); if (!/^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(sig)) return this.out({ error: 'bad-signature', detail: 'That does not look like a transaction ID.' }, 400);
+      if (this.sql.exec('SELECT 1 FROM refunds WHERE sig=? AND id!=?', sig, rf.id).toArray().length || this.sql.exec('SELECT 1 FROM requests WHERE sig=?', sig).toArray().length) return this.out({ error: 'used', detail: 'That transaction was already used.' }, 409);
+      let r; try { r = await this.settleRefund(rf, m, a.env, sig, false); } catch (e) { return this.out({ error: 'busy', detail: 'Could not check the network. Try again.' }, 502); }
+      if (!r.ok) return this.out({ error: r.error, detail: r.detail }, 400);
+      return this.out({ ok: true, refund: this.refundView(this.sql.exec('SELECT * FROM refunds WHERE id=?', rf.id).toArray()[0], a.site) });
+    }
+    return this.out({ error: 'bad-action' }, 400);
+  }
+  // Public, like the customer's payment page: the long random id is the key. The app asks for the refund, then tells us the transaction; we check the chain ourselves.
+  op_refund_get(a) {
+    const rf = this.sql.exec('SELECT * FROM refunds WHERE id=?', clean(a.id, 40)).toArray()[0]; if (!rf) return this.out({ error: 'not-found', detail: 'This refund was not found.' }, 404);
+    const m = this.me(rf.uid), v = this.refundView(rf, ''); delete v.link; delete v.by; delete v.reason; delete v.request; return this.out({ ok: true, refund: Object.assign(v, { businessName: m ? m.name : '' }) });
+  }
+  async op_refund_apireport(a) {
+    const rf = this.sql.exec('SELECT * FROM refunds WHERE id=?', clean(a.id, 40)).toArray()[0]; if (!rf) return this.out({ error: 'not-found' }, 404);
+    if (!this.limit('rfr:' + a.ip, 60, 3600000)) return this.out({ error: 'slow-down' }, 429);
+    const sig = clean(a.signature, 100); if (!/^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(sig)) return this.out({ error: 'bad-signature' }, 400);
+    if (rf.status !== 'open') return this.out({ ok: true, status: rf.status });
+    if (this.sql.exec('SELECT 1 FROM refunds WHERE sig=? AND id!=?', sig, rf.id).toArray().length || this.sql.exec('SELECT 1 FROM requests WHERE sig=?', sig).toArray().length) return this.out({ error: 'used' }, 409);
+    const m = this.me(rf.uid); if (!m) return this.out({ error: 'not-found' }, 404);
+    let r; try { r = await this.settleRefund(rf, m, a.env, sig, false); } catch (e) { return this.out({ error: 'busy' }, 502); }
+    return this.out({ ok: true, status: r.ok ? 'sent' : 'open' });
+  }
+
+  // ---- staff: cashier < manager < owner ----
+  op_staff(a) {
+    const m = this.me(a.uid); if (!m) return this.out({ error: 'no-profile' }, 400);
+    const act = a.action || 'list', R = RANK[a.role], rows = () => this.sql.exec('SELECT email, name, role, uid FROM staff WHERE merchant=? ORDER BY created', a.uid).toArray();
+    if (act === 'list') return this.out({ ok: true, staff: rows().map((x) => ({ email: x.email, name: x.name, role: x.role, joined: !!x.uid })) });
+    const email = clean(a.email, 80).toLowerCase(); if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return this.out({ error: 'bad-email', detail: 'Enter a valid email address.' }, 400);
+    const deny = (d) => this.out({ error: 'not-allowed', detail: d || 'Only the owner can do this.' }, 403);
+    const cur = this.sql.exec('SELECT * FROM staff WHERE email=?', email).toArray()[0];
+    if (act === 'add') {
+      const role = a.newRole === 'manager' ? 'manager' : 'cashier'; if (role === 'manager' && R < 3) return deny('Only the owner can add a manager directly. Add them as a cashier, then promote them.');
+      if (cur) return this.out({ error: 'exists', detail: cur.merchant === a.uid ? 'That person is already on your team.' : 'That email already works for another business.' }, 409);
+      if (rows().length >= 25) return this.out({ error: 'too-many', detail: 'You can have up to 25 staff.' }, 400);
+      this.sql.exec('INSERT INTO staff (email, merchant, uid, name, role, created) VALUES (?,?,?,?,?,?)', email, a.uid, null, clean(a.name, 40), role, now()); return this.out({ ok: true });
+    }
+    if (!cur || cur.merchant !== a.uid) return this.out({ error: 'not-found', detail: 'That person is not on your team.' }, 404);
+    if (cur.uid && cur.uid === a.actorUid) return deny('You cannot change your own role.');
+    if (act === 'role') {
+      const to = a.newRole === 'manager' ? 'manager' : 'cashier';
+      if (cur.role === 'manager' && R < 3) return deny('Only the owner can change a manager.');
+      this.sql.exec('UPDATE staff SET role=? WHERE email=?', to, email); return this.out({ ok: true });   // a manager can promote a cashier to manager
+    }
+    if (act === 'remove') { if (cur.role === 'manager' && R < 3) return deny('Only the owner can remove a manager.'); this.sql.exec('DELETE FROM staff WHERE email=?', email); return this.out({ ok: true }); }
+    return this.out({ error: 'bad-action' }, 400);
+  }
+  // Owner only. Open requests are cancelled, keys, staff and the webhook are removed, the business name is freed. Past sales stay on record.
+  op_delete(a) {
+    const m = this.me(a.uid); if (!m) return this.out({ error: 'no-profile' }, 400);
+    if (clean(a.confirm, 40).toLowerCase() !== m.handle) return this.out({ error: 'confirm', detail: 'Type your business username exactly to confirm.' }, 400);
+    this.sql.exec("UPDATE requests SET status='cancelled' WHERE uid=? AND status IN ('open','expired')", a.uid);
+    this.sql.exec("UPDATE refunds SET status='cancelled' WHERE uid=? AND status='open'", a.uid);
+    this.sql.exec("UPDATE deliveries SET state='dropped' WHERE uid=? AND state='queued'", a.uid);
+    this.sql.exec('DELETE FROM apikeys WHERE uid=?', a.uid); this.sql.exec('DELETE FROM staff WHERE merchant=?', a.uid); this.sql.exec('DELETE FROM challenges WHERE uid=?', a.uid); this.sql.exec('DELETE FROM merchants WHERE uid=?', a.uid);
+    return this.out({ ok: true });
   }
 
   // ---- API keys and webhooks ----
@@ -341,11 +503,11 @@ export class MerchantHub {
     for (const r of open) await this.refresh(r, m, a.env);
     const rows = this.sql.exec("SELECT * FROM requests WHERE uid=? AND created>=? AND created<? ORDER BY created", a.uid, from, to).toArray();
     const q = (s) => '"' + String(s == null ? '' : s).replace(/"/g, '""') + '"', usd = (u) => (Number(u || 0) / 1e6).toFixed(2);
-    const head = ['Date (UTC)', 'Request ID', 'Order / invoice', 'Status', 'Gross sale (USDC)', 'Vyqil fee 2% (USDC)', 'One-time account startup fee (USDC)', 'You received (USDC)', 'Transaction'];
+    const head = ['Date (UTC)', 'Request ID', 'Order / invoice', 'Status', 'Gross sale (USDC)', 'Vyqil fee 2% (USDC)', 'One-time account startup fee (USDC)', 'You received (USDC)', 'Refunded (USDC)', 'Transaction'];
     const lines = [head.join(',')]; let g = 0n, f = 0n, n = 0n;
     rows.forEach((r) => { const paid = r.status === 'confirmed' || r.status === 'finalized'; const fee = paid ? BigInt(r.f_units || 0) - BigInt(r.s_units || 0) : 0n; if (paid) { g += BigInt(r.units); f += BigInt(r.f_units || 0); n += BigInt(r.m_units || 0); }
-      lines.push([q(new Date(r.created).toISOString().slice(0, 19).replace('T', ' ')), q(r.id), q(r.invoice), q(r.status), paid ? usd(r.units) : '', paid ? usd(fee) : '', paid ? usd(r.s_units) : '', paid ? usd(r.m_units) : '', q(paid ? r.sig : '')].join(',')); });
-    lines.push(['', '', '', q('TOTAL (paid only)'), usd(g), '', '', usd(n), ''].join(','));
+      lines.push([q(new Date(r.created).toISOString().slice(0, 19).replace('T', ' ')), q(r.id), q(r.invoice), q(r.status), paid ? usd(r.units) : '', paid ? usd(fee) : '', paid ? usd(r.s_units) : '', paid ? usd(r.m_units) : '', paid ? usd(this.refundedOf(r.id).toString()) : '', q(paid ? r.sig : '')].join(',')); });
+    lines.push(['', '', '', q('TOTAL (paid only)'), usd(g), '', '', usd(n), '', ''].join(','));
     return this.out({ ok: true, csv: lines.join('\r\n') + '\r\n' });
   }
 }
