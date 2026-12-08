@@ -430,7 +430,7 @@ export class MerchantHub {
     const cur = this.sql.exec('SELECT * FROM staff WHERE email=?', email).toArray()[0];
     if (act === 'add') {
       const role = a.newRole === 'manager' ? 'manager' : 'cashier'; if (role === 'manager' && R < 3) return deny('Only the owner can add a manager directly. Add them as a cashier, then promote them.');
-      if (cur) return this.out({ error: 'exists', detail: cur.merchant === a.uid ? 'That person is already on your team.' : 'That email already works for another business.' }, 409);
+      if (cur) return cur.merchant === a.uid ? this.out({ ok: true, already: true }) : this.out({ error: 'exists', detail: 'That email already works for another business.' }, 409);
       if (rows().length >= 25) return this.out({ error: 'too-many', detail: 'You can have up to 25 staff.' }, 400);
       this.sql.exec('INSERT INTO staff (email, merchant, uid, name, role, created) VALUES (?,?,?,?,?,?)', email, a.uid, null, clean(a.name, 40), role, now()); return this.out({ ok: true });
     }
