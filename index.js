@@ -270,7 +270,7 @@ export class MerchantHub {
   view(rq, m, site) {
     const s = split(rq.units), paid = rq.status === 'finalized' || (rq.status === 'confirmed' && m && m.threshold === 'confirmed');
     return { id: rq.id, status: rq.status, paid: paid, businessName: m ? m.name : '', handle: m ? m.handle : '', business: true, wallet: rq.wallet, ref: rq.ref, units: rq.units, usdCents: rq.cents, invoice: rq.invoice, note: rq.note,
-      fee: s.fee.toString(), net: s.net.toString(), expiresAt: rq.expires, createdAt: rq.created, signature: rq.sig || '', issue: rq.issue || '', by: rq.by || '', customer: rq.cust || '', refunded: this.refundedOf(rq.id).toString(), payer: rq.payer || '', link: (site || '') + (String(site || '').indexOf('?') < 0 ? '?pay=' : '&pay=') + rq.id };
+      fee: s.fee.toString(), net: s.net.toString(), expiresAt: rq.expires, createdAt: rq.created, signature: rq.sig || '', issue: rq.issue || '', by: rq.by || '', customer: rq.cust || '', refunded: this.refundedOf(rq.id).toString(), refundWaiting: this.waitingOf(rq.id).toString(), payer: rq.payer || '', link: (site || '') + (String(site || '').indexOf('?') < 0 ? '?pay=' : '&pay=') + rq.id };
   }
   op_request(a) {
     const m = this.me(a.uid); if (!m || !m.verified) return this.out({ error: 'not-ready', detail: 'Finish your business profile and verify your wallet first.' }, 403);
@@ -299,7 +299,7 @@ export class MerchantHub {
   async op_get(a) {
     const rq = this.sql.exec('SELECT * FROM requests WHERE id=?', a.id).toArray()[0]; if (!rq) return this.out({ error: 'not-found', detail: 'This payment request was not found.' }, 404);
     const m = this.me(rq.uid), r2 = await this.refresh(rq, m, a.env);
-    const v = this.view(r2, m, ''); delete v.link; delete v.by; delete v.customer; delete v.refunded; delete v.payer; return this.out({ ok: true, request: v });
+    const v = this.view(r2, m, ''); delete v.link; delete v.by; delete v.customer; delete v.refunded; delete v.refundWaiting; delete v.payer; return this.out({ ok: true, request: v });
   }
   async op_report(a) {
     const rq = this.sql.exec('SELECT * FROM requests WHERE id=?', a.id).toArray()[0]; if (!rq) return this.out({ error: 'not-found' }, 404);
@@ -341,7 +341,9 @@ export class MerchantHub {
   }
 
   // ---- refunds (managers and owners) ----
-  refundedOf(reqId) { const r = this.sql.exec("SELECT units FROM refunds WHERE req=? AND status IN ('open','sent')", reqId).toArray(); return r.reduce((n, x) => n + BigInt(x.units), 0n); }
+  // Only refunds that were really sent (confirmed on the chain) count as refunded. A refund that was started but not approved is "waiting", not refunded.
+  refundedOf(reqId) { const r = this.sql.exec("SELECT units FROM refunds WHERE req=? AND status='sent'", reqId).toArray(); return r.reduce((n, x) => n + BigInt(x.units), 0n); }
+  waitingOf(reqId) { const r = this.sql.exec("SELECT units FROM refunds WHERE req=? AND status='open'", reqId).toArray(); return r.reduce((n, x) => n + BigInt(x.units), 0n); }
   refundView(rf, site) {
     const amt = (Number(rf.units) / 1e6).toFixed(2), q = this.sql.exec('SELECT invoice FROM requests WHERE id=?', rf.req).toArray()[0];
     // The business opens this link in VyqilPay and approves with its own wallet. It is a normal VyqilPay transfer: VyqilPay pays the network fee and adds 1% on top.
