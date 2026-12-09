@@ -144,6 +144,7 @@ export default {
       if (req.method === 'GET' && path === '/m/pub') return out(await call('pub', { u: clean(url.searchParams.get('u'), 40).toLowerCase() }));
       if (req.method === 'GET' && path === '/m/refund/get') return out(await call('refund_get', { id: clean(url.searchParams.get('id'), 40) }));
       if (req.method === 'POST' && path === '/m/refund/report') { let b2; try { b2 = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); } return out(await call('refund_apireport', { id: clean(b2.id, 40), signature: clean(b2.signature, 100), env: envPick(env), ip: ip })); }
+      if (req.method === 'GET' && path === '/m/refunds') return out(await call('refunds_bysig', { sigs: String(url.searchParams.get('sigs') || '').slice(0, 2000), ip }));
       if (req.method === 'GET' && path === '/m/r') return out(await call('get', { id: clean(url.searchParams.get('id'), 40), env: envPick(env) }));
       if (req.method === 'POST' && (path === '/m/open' || path === '/m/r/report')) {
         let b; try { b = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); }
@@ -407,6 +408,18 @@ export class MerchantHub {
     return this.out({ error: 'bad-action' }, 400);
   }
   // Public, like the customer's payment page: the long random id is the key. The app asks for the refund, then tells us the transaction; we check the chain ourselves.
+  // Public: a customer's app asks which of its own payments (by transaction ID) were refunded. Only totals and times come back.
+  op_refunds_bysig(a) {
+    if (!this.limit('rfs:' + a.ip, 240, 3600000)) return this.out({ error: 'slow-down' }, 429);
+    const sigs = String(a.sigs || '').split(',').map((x) => x.trim()).filter((x) => /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(x)).slice(0, 20), out = {};
+    for (const sg of sigs) {
+      const rq = this.sql.exec('SELECT id, uid FROM requests WHERE sig=?', sg).toArray()[0]; if (!rq) continue;
+      const rows = this.sql.exec("SELECT units, created FROM refunds WHERE req=? AND status='sent' ORDER BY created", rq.id).toArray(); if (!rows.length) continue;
+      const m = this.me(rq.uid);
+      out[sg] = { refunded: rows.reduce((n, x) => n + BigInt(x.units), 0n).toString(), items: rows.map((x) => ({ units: x.units, at: x.created })), businessName: m ? m.name : '' };
+    }
+    return this.out({ ok: true, refunds: out });
+  }
   op_refund_get(a) {
     const rf = this.sql.exec('SELECT * FROM refunds WHERE id=?', clean(a.id, 40)).toArray()[0]; if (!rf) return this.out({ error: 'not-found', detail: 'This refund was not found.' }, 404);
     const m = this.me(rf.uid), v = this.refundView(rf, ''); delete v.link; delete v.by; delete v.reason; delete v.request; return this.out({ ok: true, refund: Object.assign(v, { businessName: m ? m.name : '' }) });
