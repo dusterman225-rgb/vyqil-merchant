@@ -6,8 +6,8 @@
   "durable_objects": { "bindings": [{ "name": "MHUB", "class_name": "MerchantHub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MerchantHub"] }],
   "vars": {
-    "ALLOWED_ORIGIN": "https://dusterman225-rgb.github.io",
+    "ALLOWED_ORIGIN": "https://dusterman225-rgb.github.io,https://vyqil.com,https://www.vyqil.com",
     "FIREBASE_PROJECT_ID": "vyro-104df",
-    "SITE_URL": "https://dusterman225-rgb.github.io/Vyro/index.html"
+    "SITE_URL": "https://vyqil.com"
   }
 }
