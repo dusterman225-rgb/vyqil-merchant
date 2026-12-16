@@ -133,6 +133,7 @@ export default {
     const origin = req.headers.get('Origin') || '';
     const url = new URL(req.url), path = url.pathname;
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(env, origin) });
+    if (Number(req.headers.get('Content-Length') || 0) > 20000) return reply(env, origin, { error: 'too-big' }, 413);
     if (path === '/' || path === '/health') return reply(env, origin, { ok: true, service: 'vyqil-merchant' });
     const hub = env.MHUB.get(env.MHUB.idFromName('main'));
     const call = async (op, args) => { const r = await hub.fetch('https://hub/op', { method: 'POST', body: JSON.stringify({ op: op, a: args }) }); return { status: r.status, body: await r.json() }; };
@@ -316,7 +317,7 @@ export class MerchantHub {
     if (!m || ['cancelled', 'finalized', 'failed'].indexOf(rq.status) >= 0 || !env || !env.SOLANA_RPC) return rq;
     if (now() - (rq.checked || 0) < 1500) return rq;
     this.sql.exec('UPDATE requests SET checked=? WHERE id=?', now(), rq.id);
-    let sig = rq.sig;
+    let sig = rq.sig; const hinted = !!sig;   // a signature sent in by a visitor is only a hint
     try {
       if (!sig) { const l = await rpc(env, 'getSignaturesForAddress', [rq.ref, { limit: 5, commitment: 'confirmed' }]); const hit = (l || []).filter((x) => !x.err)[0]; sig = hit ? hit.signature : ''; }
       if (!sig) {
@@ -325,10 +326,12 @@ export class MerchantHub {
       }
       const st = await rpc(env, 'getSignatureStatuses', [[sig], { searchTransactionHistory: true }]), s = st && st.value && st.value[0];
       if (!s) return rq;                                                                       // not on the chain (yet)
+      if (s.err && hinted) { this.sql.exec('UPDATE requests SET sig=NULL WHERE id=?', rq.id); return rq; }   // a hint that failed must never close the request
       if (s.err) { this.sql.exec("UPDATE requests SET status='failed', sig=? WHERE id=?", sig, rq.id); rq.status = 'failed'; this.event(rq, 'failed'); return rq; }
       if (s.confirmationStatus !== 'confirmed' && s.confirmationStatus !== 'finalized') return rq;
       const tx = await rpc(env, 'getTransaction', [sig, { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: 0 }]);
       const v = verifyTx(tx, { mint: MINT, merchantWallet: rq.wallet, ref: rq.ref, gross: rq.units });
+      if (!v.ok && hinted) { this.sql.exec('UPDATE requests SET sig=NULL WHERE id=?', rq.id); return rq; }   // a hint that does not pay this request is thrown away; the chain is searched again
       if (!v.ok) { this.sql.exec("UPDATE requests SET status='mismatch', issue=?, sig=? WHERE id=?", v.error, sig, rq.id); rq.status = 'mismatch'; rq.issue = v.error; return rq; }
       const next = s.confirmationStatus === 'finalized' ? 'finalized' : 'confirmed';
       if (rq.status !== next && !(rq.status === 'finalized')) {
