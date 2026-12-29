@@ -125,7 +125,7 @@ function origins(env) { return String(env.ALLOWED_ORIGIN || '').split(',').map((
 function cors(env, origin) { const ok = origins(env).indexOf(origin) >= 0; return { 'Access-Control-Allow-Origin': ok ? origin : (origins(env)[0] || ''), 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Vq-2fa', 'Vary': 'Origin' }; }
 function reply(env, origin, obj, status, extra) { return new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status: status || 200, headers: Object.assign({ 'Content-Type': typeof obj === 'string' ? 'text/csv; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store' }, cors(env, origin), extra || {}) }); }
 
-const AUTH_PATHS = ['/m/staff', '/m/refund', '/m/delete', '/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
+const AUTH_PATHS = ['/m/backup', '/m/staff', '/m/refund', '/m/delete', '/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
 const API_KEY_OK = ['/m/me', '/m/request', '/m/cancel', '/m/list', '/m/statement'];   // an API key can create and read requests, never change the wallet or settings
 
 // Two-step sign-in lock. A signed-in person who turned on authenticator-app codes in VyqilPay must show the code-screen proof on every call below.
@@ -147,6 +147,12 @@ async function tfaOk(req, env, token, origin) {
     if (!j.enrolled || j.proofOk) { tfaSeen[ck] = Date.now() + 60000; const ks = Object.keys(tfaSeen); if (ks.length > 500) delete tfaSeen[ks[0]]; return true; }
     return false;
   } catch (e) { return 'down'; }
+}
+
+// Owner accounts allowed to download a backup: ADMIN_EMAILS (a plain setting, not a secret) lists their sign-in emails, separated by commas.
+function isAdmin(env, email) {
+  const list = String(env.ADMIN_EMAILS || '').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
+  return !!email && list.indexOf(String(email).toLowerCase()) >= 0;
 }
 
 export default {
@@ -184,6 +190,7 @@ export default {
         if (tf === 'down') return reply(env, origin, { error: '2fa-unavailable', detail: 'The two-step check is not answering. Try again in a minute.' }, 503);
         if (!tf) return reply(env, origin, { error: '2fa-required', detail: 'Enter your two-step code again.' }, 401);
         uid = u.uid; email = u.email; }
+      if (path === '/m/backup' && !isAdmin(env, email)) return reply(env, origin, { error: 'not-allowed', detail: 'Only the owner account can download a backup.' }, 403);
       let b = {}; if (req.method === 'POST') { try { b = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); } }
       const a = Object.assign({}, b, { uid: uid, email: email, viaKey: viaKey, site: env.SITE_URL, env: envPick(env), month: url.searchParams.get('month') || '', ip: ip });
       const op = path.slice(3).replace('/', '_');
@@ -216,6 +223,16 @@ export class MerchantHub {
     try { this.sql.exec('ALTER TABLE requests ADD COLUMN cust TEXT'); } catch (e) { /* already there */ }
   }
   out(o, s) { return new Response(JSON.stringify(o), { status: s || 200 }); }
+  // Owner backup: every table that matters, as plain lists. Webhook secrets are left out on purpose (a business can create a new one); API keys are only stored as one-way hashes.
+  op_backup() {
+    const all = (t, cols) => this.sql.exec('SELECT ' + (cols || '*') + ' FROM ' + t).toArray();
+    return this.out({
+      service: 'vyqil-merchant', exportedAt: new Date().toISOString(),
+      merchants: all('merchants', 'uid, name, handle, wallet, verified, threshold, hook_url, created'),
+      staff: all('staff'), requests: all('requests'), refunds: all('refunds'), apikeys: all('apikeys'), events: all('events')
+    });
+  }
+
   limit(k, max, ms) { const t = now(), r = this.sql.exec('SELECT n, win FROM rate WHERE k=?', k).toArray()[0]; if (!r || t - r.win > ms) { this.sql.exec('INSERT OR REPLACE INTO rate VALUES (?,?,?)', k, 1, t); return true; } if (r.n >= max) return false; this.sql.exec('UPDATE rate SET n=n+1 WHERE k=?', k); return true; }
   me(uid) { return this.sql.exec('SELECT * FROM merchants WHERE uid=?', uid).toArray()[0] || null; }
   byHandle(h) { return this.sql.exec('SELECT * FROM merchants WHERE handle=?', h).toArray()[0] || null; }
