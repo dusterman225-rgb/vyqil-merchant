@@ -122,11 +122,32 @@ async function edVerify(pubB58, msg, sig) {
 
 // ---------------------------------------------------------------- web front door
 function origins(env) { return String(env.ALLOWED_ORIGIN || '').split(',').map((x) => x.trim()).filter(Boolean); }
-function cors(env, origin) { const ok = origins(env).indexOf(origin) >= 0; return { 'Access-Control-Allow-Origin': ok ? origin : (origins(env)[0] || ''), 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Vary': 'Origin' }; }
+function cors(env, origin) { const ok = origins(env).indexOf(origin) >= 0; return { 'Access-Control-Allow-Origin': ok ? origin : (origins(env)[0] || ''), 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Vq-2fa', 'Vary': 'Origin' }; }
 function reply(env, origin, obj, status, extra) { return new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status: status || 200, headers: Object.assign({ 'Content-Type': typeof obj === 'string' ? 'text/csv; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store' }, cors(env, origin), extra || {}) }); }
 
 const AUTH_PATHS = ['/m/staff', '/m/refund', '/m/delete', '/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
 const API_KEY_OK = ['/m/me', '/m/request', '/m/cancel', '/m/list', '/m/statement'];   // an API key can create and read requests, never change the wallet or settings
+
+// Two-step sign-in lock. A signed-in person who turned on authenticator-app codes in VyqilPay must show the code-screen proof on every call below.
+// Asks the vyqil-pay worker (service binding named PAY). If PAY is not connected, two-step is not switched on for this worker and calls go through.
+// If PAY is connected but cannot answer, the call is refused ('2fa-unavailable') instead of passing unchecked. API keys (server-to-server) are not covered.
+const tfaSeen = {};
+async function tfaOk(req, env, token, origin) {
+  if (!env.PAY) return true;
+  const proof = req.headers.get('X-Vq-2fa') || '', ck = token.slice(-24) + '|' + proof, hit = tfaSeen[ck];
+  if (hit && hit > Date.now()) return true;
+  try {
+    const r = await env.PAY.fetch('https://pay/2fa/status', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Origin: origin || (origins(env)[0] || '') }, body: JSON.stringify({ proof: proof }) });
+    if (r.status !== 200) {
+      if (r.status < 500) return true;   // 4xx: not a valid sign-in; the checks here decide
+      let e0 = {}; try { e0 = await r.json(); } catch (x) { /* empty */ }
+      return e0.error === 'not-set-up' ? true : 'down';
+    }
+    const j = await r.json();
+    if (!j.enrolled || j.proofOk) { tfaSeen[ck] = Date.now() + 60000; const ks = Object.keys(tfaSeen); if (ks.length > 500) delete tfaSeen[ks[0]]; return true; }
+    return false;
+  } catch (e) { return 'down'; }
+}
 
 export default {
   async fetch(req, env) {
@@ -158,7 +179,11 @@ export default {
       if (/^vqk_(live|test)_[A-Za-z0-9]{20,}$/.test(tok)) {
         if (API_KEY_OK.indexOf(path) < 0) return reply(env, origin, { error: 'key-not-allowed', detail: 'API keys cannot change settings.' }, 403);
         const k = await call('keyUid', { hash: await sha256hex(tok) }); if (!k.body.uid) return reply(env, origin, { error: 'bad-key' }, 401); uid = k.body.uid; viaKey = true;
-      } else { const u = await firebaseUser(tok, env); if (!u) return reply(env, origin, { error: 'signin', detail: 'Please sign in again.' }, 401); if (!u.verified) return reply(env, origin, { error: 'verify-email', detail: 'Please verify your email first.' }, 403); uid = u.uid; email = u.email; }
+      } else { const u = await firebaseUser(tok, env); if (!u) return reply(env, origin, { error: 'signin', detail: 'Please sign in again.' }, 401); if (!u.verified) return reply(env, origin, { error: 'verify-email', detail: 'Please verify your email first.' }, 403);
+        const tf = await tfaOk(req, env, tok, origin);
+        if (tf === 'down') return reply(env, origin, { error: '2fa-unavailable', detail: 'The two-step check is not answering. Try again in a minute.' }, 503);
+        if (!tf) return reply(env, origin, { error: '2fa-required', detail: 'Enter your two-step code again.' }, 401);
+        uid = u.uid; email = u.email; }
       let b = {}; if (req.method === 'POST') { try { b = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); } }
       const a = Object.assign({}, b, { uid: uid, email: email, viaKey: viaKey, site: env.SITE_URL, env: envPick(env), month: url.searchParams.get('month') || '', ip: ip });
       const op = path.slice(3).replace('/', '_');
