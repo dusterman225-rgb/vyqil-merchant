@@ -4,6 +4,8 @@
   "compatibility_date": "2025-01-01",
   "observability": { "enabled": true },
   "durable_objects": { "bindings": [{ "name": "MHUB", "class_name": "MerchantHub" }] },
+  // Lets this worker ask vyqil-pay whether a person's two-step proof is valid. Add it in the dashboard: Settings > Bindings > Service binding, variable name PAY, service vyqil-pay.
+  "services": [{ "binding": "PAY", "service": "vyqil-pay" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MerchantHub"] }],
   "vars": {
     "ALLOWED_ORIGIN": "https://dusterman225-rgb.github.io,https://vyqil.com,https://www.vyqil.com",
