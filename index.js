@@ -377,10 +377,12 @@ export class MerchantHub {
       if (!v.ok) { this.sql.exec("UPDATE requests SET status='mismatch', issue=?, sig=? WHERE id=?", v.error, sig, rq.id); rq.status = 'mismatch'; rq.issue = v.error; return rq; }
       const next = s.confirmationStatus === 'finalized' ? 'finalized' : 'confirmed';
       if (rq.status !== next && !(rq.status === 'finalized')) {
+        const firstPaid = rq.status !== 'confirmed' && rq.status !== 'finalized';   // the first time this request counts as paid
         this.sql.exec('UPDATE requests SET status=?, sig=?, payer=?, m_units=?, f_units=?, s_units=?, issue=NULL, confirmed_at=COALESCE(confirmed_at,?), finalized_at=CASE WHEN ?=\'finalized\' THEN ? ELSE finalized_at END WHERE id=?',
           next, sig, v.payer, v.merchantUnits.toString(), v.feeUnits.toString(), v.startupUnits.toString(), now(), next, now(), rq.id);
         rq = this.sql.exec('SELECT * FROM requests WHERE id=?', rq.id).toArray()[0];
         this.event(rq, next); await this.queueHook(m, rq, 'payment.' + next);
+        if (firstPaid) await this.alertOwner(env, rq);
       }
     } catch (e) { /* the chain or the network was busy: the next look will try again */ }
     return this.sql.exec('SELECT * FROM requests WHERE id=?', rq.id).toArray()[0] || rq;
@@ -529,6 +531,12 @@ export class MerchantHub {
     const m = this.me(a.uid); const secret = (u && (!m.hook_secret || a.rotate)) ? 'whsec_' + hex(rand(24)) : m.hook_secret;
     this.sql.exec('UPDATE merchants SET hook_url=?, hook_secret=? WHERE uid=?', u || null, u ? secret : null, a.uid);
     return this.out({ ok: true, secret: (u && (!m.hook_secret || a.rotate)) ? secret : '' });
+  }
+  // Phone alert to the business owner: "Payment confirmed". Fixed wording, no amount, name or note. Asks the vyqil-pay worker (service binding PAY),
+  // which sends it to the phones the owner turned alerts on for. Never allowed to hold up or break a payment.
+  async alertOwner(env, rq) {
+    if (!env || !env.PAY) return;
+    try { await Promise.race([env.PAY.fetch('https://merchant-internal/biz/confirmed', { method: 'POST', body: JSON.stringify({ toUid: rq.uid, req: rq.id }) }), new Promise((r) => setTimeout(r, 3000))]); } catch (e) { /* best effort */ }
   }
   // Signed, retried, one delivery per event. Receivers dedupe on event id.
   async queueHook(m, rq, type) {
