@@ -125,7 +125,7 @@ function origins(env) { return String(env.ALLOWED_ORIGIN || '').split(',').map((
 function cors(env, origin) { const ok = origins(env).indexOf(origin) >= 0; return { 'Access-Control-Allow-Origin': ok ? origin : (origins(env)[0] || ''), 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Vq-2fa', 'Vary': 'Origin' }; }
 function reply(env, origin, obj, status, extra) { return new Response(typeof obj === 'string' ? obj : JSON.stringify(obj), { status: status || 200, headers: Object.assign({ 'Content-Type': typeof obj === 'string' ? 'text/csv; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store' }, cors(env, origin), extra || {}) }); }
 
-const AUTH_PATHS = ['/m/backup', '/m/staff', '/m/refund', '/m/delete', '/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
+const AUTH_PATHS = ['/m/backup', '/m/restore', '/m/staff', '/m/refund', '/m/delete', '/m/me', '/m/profile', '/m/challenge', '/m/verify', '/m/settings', '/m/request', '/m/cancel', '/m/list', '/m/statement', '/m/webhook', '/m/apikey', '/m/apikey/revoke'];
 const API_KEY_OK = ['/m/me', '/m/request', '/m/cancel', '/m/list', '/m/statement'];   // an API key can create and read requests, never change the wallet or settings
 
 // Two-step sign-in lock. A signed-in person who turned on authenticator-app codes in VyqilPay must show the code-screen proof on every call below.
@@ -160,7 +160,7 @@ export default {
     const origin = req.headers.get('Origin') || '';
     const url = new URL(req.url), path = url.pathname;
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(env, origin) });
-    if (Number(req.headers.get('Content-Length') || 0) > 20000) return reply(env, origin, { error: 'too-big' }, 413);
+    if (Number(req.headers.get('Content-Length') || 0) > (path === '/m/restore' ? 3000000 : 20000)) return reply(env, origin, { error: 'too-big' }, 413);
     if (path === '/' || path === '/health') return reply(env, origin, { ok: true, service: 'vyqil-merchant' });
     const hub = env.MHUB.get(env.MHUB.idFromName('main'));
     const call = async (op, args) => { const r = await hub.fetch('https://hub/op', { method: 'POST', body: JSON.stringify({ op: op, a: args }) }); return { status: r.status, body: await r.json() }; };
@@ -190,7 +190,7 @@ export default {
         if (tf === 'down') return reply(env, origin, { error: '2fa-unavailable', detail: 'The two-step check is not answering. Try again in a minute.' }, 503);
         if (!tf) return reply(env, origin, { error: '2fa-required', detail: 'Enter your two-step code again.' }, 401);
         uid = u.uid; email = u.email; }
-      if (path === '/m/backup' && !isAdmin(env, email)) return reply(env, origin, { error: 'not-allowed', detail: 'Only the owner account can download a backup.' }, 403);
+      if ((path === '/m/backup' || path === '/m/restore') && !isAdmin(env, email)) return reply(env, origin, { error: 'not-allowed', detail: 'Only the owner account can use backups.' }, 403);
       let b = {}; if (req.method === 'POST') { try { b = await req.json(); } catch (e) { return reply(env, origin, { error: 'bad-json' }, 400); } }
       const a = Object.assign({}, b, { uid: uid, email: email, viaKey: viaKey, site: env.SITE_URL, env: envPick(env), month: url.searchParams.get('month') || '', ip: ip });
       const op = path.slice(3).replace('/', '_');
@@ -231,6 +231,59 @@ export class MerchantHub {
       merchants: all('merchants', 'uid, name, handle, wallet, verified, threshold, hook_url, created'),
       staff: all('staff'), requests: all('requests'), refunds: all('refunds'), apikeys: all('apikeys'), events: all('events')
     });
+  }
+
+  // Owner restore from a backup file. It only ADDS what is missing (matched by id) and never overwrites or deletes anything that exists now.
+  // a.dry = true only counts what would be added. Webhook addresses are not restored (their secrets are not in backups): set the webhook again.
+  // The activity log is history and is not restored.
+  op_restore(a) {
+    const CAP = 20000, list = (x) => (Array.isArray(x) ? x.slice(0, CAP).filter((r) => r && typeof r === 'object') : []);
+    const T = (v, n) => (v == null || v === '' ? null : String(v).slice(0, n || 200));
+    const I = (v) => { if (v == null || v === '') return null; if (typeof v === 'string' && /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d/.test(v)) { const t = Date.parse(v.replace(' ', 'T').slice(0, 19) + 'Z'); return Number.isFinite(t) ? t : null; } const n = Number(v); return Number.isFinite(n) ? Math.trunc(n) : null; };
+    const has = (t, col, v) => !!this.sql.exec('SELECT 1 FROM ' + t + ' WHERE ' + col + '=? LIMIT 1', v).toArray()[0];
+    const dry = !!a.dry, res = { added: {}, skipped: {}, bad: {} };
+    const note = (k, kind) => { res[kind][k] = (res[kind][k] || 0) + 1; };
+    const ins = (t, cols, vals) => this.sql.exec('INSERT OR IGNORE INTO ' + t + ' (' + cols.join(',') + ') VALUES (' + cols.map(() => '?').join(',') + ')', ...vals);
+    const known = new Set(this.sql.exec('SELECT uid FROM merchants').toArray().map((r) => r.uid));
+    const seenH = new Set();
+    for (const r of list(a.merchants)) {
+      const uid = T(r.uid, 128), handle = T(r.handle, 40) && T(r.handle, 40).toLowerCase(), wallet = T(r.wallet, 100);
+      if (!uid || !handle || !wallet) { note('merchants', 'bad'); continue; }
+      if (has('merchants', 'uid', uid)) { note('merchants', 'skipped'); continue; }
+      if (has('merchants', 'handle', handle) || seenH.has(handle)) { note('merchants', 'skipped'); continue; }
+      seenH.add(handle); known.add(uid); note('merchants', 'added');
+      if (!dry) ins('merchants', ['uid', 'name', 'handle', 'wallet', 'verified', 'threshold', 'created'], [uid, T(r.name, 80), handle, wallet, r.verified ? 1 : 0, T(r.threshold, 20) || 'confirmed', I(r.created)]);
+    }
+    for (const r of list(a.staff)) {
+      const email = T(r.email, 200) && T(r.email, 200).toLowerCase(), merchant = T(r.merchant, 128), role = T(r.role, 20);
+      if (!email || !merchant || !known.has(merchant) || !(role === 'cashier' || role === 'manager')) { note('staff', 'bad'); continue; }
+      if (has('staff', 'email', email)) { note('staff', 'skipped'); continue; }
+      note('staff', 'added'); if (!dry) ins('staff', ['email', 'merchant', 'uid', 'name', 'role', 'created'], [email, merchant, T(r.uid, 128), T(r.name, 40), role, I(r.created)]);
+    }
+    for (const r of list(a.apikeys)) {
+      const hash = T(r.hash, 64), uid = T(r.uid, 128);
+      if (!hash || !/^[0-9a-f]{64}$/.test(hash) || !uid || !known.has(uid)) { note('apikeys', 'bad'); continue; }
+      if (has('apikeys', 'hash', hash)) { note('apikeys', 'skipped'); continue; }
+      note('apikeys', 'added'); if (!dry) ins('apikeys', ['hash', 'uid', 'label', 'created', 'last'], [hash, uid, T(r.label, 60), I(r.created), I(r.last)]);
+    }
+    const RC = ['id', 'uid', 'ref', 'units', 'cents', 'invoice', 'note', 'status', 'source', 'created', 'expires', 'sig', 'payer', 'm_units', 'f_units', 's_units', 'confirmed_at', 'finalized_at', 'idem', 'issue', 'wallet', 'checked', 'by', 'cust'];
+    const RI = new Set(['cents', 'created', 'expires', 'confirmed_at', 'finalized_at', 'checked']);
+    const rqIds = new Set();
+    for (const r of list(a.requests)) {
+      const id = T(r.id, 40), uid = T(r.uid, 128), status = T(r.status, 20);
+      if (!id || !uid || !known.has(uid) || !status) { note('requests', 'bad'); continue; }
+      if (has('requests', 'id', id)) { note('requests', 'skipped'); rqIds.add(id); continue; }
+      rqIds.add(id); note('requests', 'added');
+      if (!dry) ins('requests', RC, RC.map((c) => (RI.has(c) ? (c === 'checked' ? (I(r[c]) || 0) : I(r[c])) : T(r[c], c === 'note' || c === 'invoice' ? 500 : 200))));
+    }
+    const FC = ['id', 'req', 'uid', 'ref', 'units', 'reason', 'by', 'status', 'sig', 'to_wallet', 'from_wallet', 'created', 'checked'];
+    for (const r of list(a.refunds)) {
+      const id = T(r.id, 40), req = T(r.req, 40), uid = T(r.uid, 128);
+      if (!id || !req || !uid || !known.has(uid) || !T(r.status, 20)) { note('refunds', 'bad'); continue; }
+      if (has('refunds', 'id', id)) { note('refunds', 'skipped'); continue; }
+      note('refunds', 'added'); if (!dry) ins('refunds', FC, FC.map((c) => (c === 'created' || c === 'checked' ? I(r[c]) : T(r[c], c === 'reason' ? 500 : 200))));
+    }
+    return this.out({ ok: true, dry, ...res });
   }
 
   limit(k, max, ms) { const t = now(), r = this.sql.exec('SELECT n, win FROM rate WHERE k=?', k).toArray()[0]; if (!r || t - r.win > ms) { this.sql.exec('INSERT OR REPLACE INTO rate VALUES (?,?,?)', k, 1, t); return true; } if (r.n >= max) return false; this.sql.exec('UPDATE rate SET n=n+1 WHERE k=?', k); return true; }
