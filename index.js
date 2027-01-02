@@ -25,6 +25,7 @@ const EXPIRE_MIN = 15, EXPIRE_MAX = 1440;
 const RANK = { none: 0, api: 1, cashier: 1, manager: 2, owner: 3 };
 // Lowest role allowed to run each operation. Cashiers: sell and look. Managers: refunds, staff, settings, statements. Owners: also delete the account.
 const NEED = { me: 0, profile: 0, request: 1, cancel: 1, list: 1, statement: 2, settings: 2, challenge: 2, verify: 2, apikey: 2, apikey_revoke: 2, webhook: 2, staff: 2, refund: 2, delete: 3 };
+const LOOKS_LIKE_VYQIL = /(v_*y_*[qg9]_*[il1]_*[il1]|y_*[qg9]_*[il1]_*[il1]|v_*[qg9]_*[il1]_*[il1]|v_*y_*[il1]_*[il1]|v_*y_*[qg9]_*[il1]|[a-z0-9]_*y_*[qg9]_*[il1]_*[il1]|v_*[a-z0-9]_*[qg9]_*[il1]_*[il1]|v_*y_*[a-z0-9]_*[il1]_*[il1]|v_*y_*[qg9]_*[a-z0-9]_*[il1]|v_*y_*[qg9]_*[il1]_*[a-z0-9]|v_*[a-z0-9]_*y_*[qg9]_*[il1]_*[il1]|v_*y_*[a-z0-9]_*[qg9]_*[il1]_*[il1]|v_*y_*[qg9]_*[a-z0-9]_*[il1]_*[il1]|v_*y_*[qg9]_*[il1]_*[a-z0-9]_*[il1]|y_*v_*[qg9]_*[il1]_*[il1]|v_*[qg9]_*y_*[il1]_*[il1]|v_*y_*[il1]_*[qg9]_*[il1])/;   // never given to anyone but a Vyqil admin: vyqil, vyqi1, vyqll, v_y_q_i_l, vygil, vyqi...
 const HANDLE = /^[a-z0-9_]{3,24}\.biz$/;        // business handles always end in .biz; personal usernames can never contain a dot
 
 // ---------------------------------------------------------------- small helpers
@@ -331,6 +332,7 @@ export class MerchantHub {
     if (!HANDLE.test(handle)) return this.out({ error: 'bad-handle', detail: 'Business usernames are 3-24 letters, numbers or underscores, followed by .biz (example: joes_coffee.biz).' }, 400);
     let ok = false; try { ok = b58dec(wallet).length === 32; } catch (e) { /* invalid */ }
     if (!ok) return this.out({ error: 'bad-wallet', detail: 'That is not a Solana wallet address.' }, 400);
+    if (LOOKS_LIKE_VYQIL.test(handle.replace(/\.biz$/, '')) && !isAdmin(this.env, a.email)) return this.out({ error: 'bad-handle', detail: 'That business username is not available. Please choose another.' }, 400);
     const taken = this.byHandle(handle); if (taken && taken.uid !== a.uid) return this.out({ error: 'taken', detail: 'That business username is already taken.' }, 409);
     const cur = this.me(a.uid);
     if (!cur) this.sql.exec('INSERT INTO merchants (uid, name, handle, wallet, verified, created) VALUES (?,?,?,?,0,?)', a.uid, name, handle, wallet, now());
